@@ -2,7 +2,7 @@
 PwC job scraper (jobs-ta.pwc.com)
 ---------------------------------
 Collects: Job ID, Job Title, Location, Min/Max Experience, Job Link,
-Posted Date, Job Description  ->  pwc_jobs.csv
+Posted Date, Job Description (plain text, no HTML tags)  ->  pwc_jobs.csv
 
 Setup (run once):
     pip install playwright beautifulsoup4 pandas
@@ -14,6 +14,7 @@ Run:
 Tip: set HEADLESS = False to watch the browser while debugging.
 """
 
+import html
 import json
 import os
 import random
@@ -35,11 +36,11 @@ SEARCH_URL = "https://jobs-ta.pwc.com/global/en/search-results?qcountry=India"
 ROLE_KEYWORDS = ["data engineer"]
 ROLE_FILTER = False               # False = keep every role (True = only ROLE_KEYWORDS)
 MATCH_DESCRIPTION = False         # True = also match keywords inside the job description
-DAYS_BACK = 30                   # keep only jobs posted in the last N days (None = no date filter)
+DAYS_BACK = 30                    # keep only jobs posted in the last N days (None = no date filter)
 KEEP_IF_NO_DATE = True            # keep jobs whose posted date can't be found
 INDIA_ONLY = True                 # extra safety: drop any job whose country is not India
 PAGE_SIZE = 10                    # jobs per results page (pagination uses ?from=0,10,20...)
-MAX_PAGES = 5                 # safety cap; stops earlier when no new jobs appear
+MAX_PAGES = 5                     # safety cap; stops earlier when no new jobs appear
 OUTPUT_CSV = "pwc_jobs.csv"
 HEADLESS = True
 MIN_DELAY, MAX_DELAY = 1.5, 3.5   # polite random delay between requests (seconds)
@@ -141,6 +142,27 @@ def is_recent(posted):
     return d >= date.today() - timedelta(days=DAYS_BACK)
 
 
+def clean_description(raw):
+    """Turn escaped or raw HTML into plain text with sensible line breaks."""
+    text = raw or ""
+    # The site's HTML may be escaped (&lt;p&gt;), sometimes twice -> unescape until stable
+    for _ in range(3):
+        unescaped = html.unescape(text)
+        if unescaped == text:
+            break
+        text = unescaped
+    # Keep paragraph/line structure before removing tags
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|li|ul|ol|h[1-6]|tr)>", "\n", text)
+    text = re.sub(r"(?i)<li[^>]*>", "• ", text)
+    # Strip whatever tags remain
+    text = BeautifulSoup(text, "html.parser").get_text()
+    # Tidy whitespace
+    text = text.replace("\xa0", " ")
+    # Collapse all line breaks/extra spaces into ONE single paragraph
+    return " ".join(text.split())
+
+
 def collect_job_links(page):
     """Load results pages directly with ?from=N and collect unique job URLs."""
     links = {}
@@ -230,13 +252,13 @@ def parse_job(page, url):
         print(f"  [skip - not India] {location}")
         return None
 
-    # ---- Description (HTML -> clean text) ----
+    # ---- Description (escaped/raw HTML -> clean plain text) ----
     desc_html = data.get("description") or ""
     if desc_html:
-        description = BeautifulSoup(desc_html, "html.parser").get_text("\n", strip=True)
+        description = clean_description(desc_html)
     else:
         main = soup.find("main") or soup
-        description = main.get_text("\n", strip=True)
+        description = clean_description(main.get_text("\n", strip=True))
 
     if not matches_role(title, description):
         print(f"  [skip - not a data engineering role] {title}")
@@ -264,8 +286,16 @@ def parse_job(page, url):
 def main():
     done = set()
     if os.path.exists(OUTPUT_CSV):                       # resume support
-        done = set(pd.read_csv(OUTPUT_CSV)["Job Link"])
-        print(f"Resuming: {len(done)} jobs already saved")
+        old = pd.read_csv(OUTPUT_CSV, encoding="utf-8-sig")
+        # Remove HTML tags from rows saved by earlier runs, too
+        old["Job Description"] = old["Job Description"].apply(
+            lambda x: clean_description("" if pd.isna(x) else str(x)))
+        try:
+            old.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
+        except PermissionError:
+            raise SystemExit(f"Close {OUTPUT_CSV} in Excel first, then run again.")
+        done = set(old["Job Link"])
+        print(f"Resuming: {len(done)} jobs already saved (descriptions cleaned)")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=HEADLESS)
